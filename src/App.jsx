@@ -3,7 +3,7 @@ import {
   Activity, ArrowDownWideNarrow, ArrowUpDown, BarChart3, Bell, CalendarDays, Check,
   CheckCheck, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, CircleHelp,
   Clock3, Download, Ellipsis, Flame, FolderKanban, LayoutDashboard, ListTodo,
-  Menu, Moon, MoreHorizontal, Pencil, Plus, Search, Settings, SlidersHorizontal,
+  LogOut, Menu, Moon, MoreHorizontal, Pencil, Plus, Search, Settings, SlidersHorizontal,
   Sparkles, Sun, Tag, Target, Trash2, Upload, X, Zap
 } from "lucide-react";
 import "./App.css";
@@ -98,10 +98,13 @@ function isOverdue(task) {
   return !task.done && Boolean(task.dueDate) && task.dueDate < todayString();
 }
 
-function App() {
+function App({ onSignOut, profileName }) {
   const [tasks, setTasks] = useState(readStoredTasks);
   const [projects, setProjects] = useState(readProjects);
-  const [settings, setSettings] = useState(readSettings);
+  const [settings, setSettings] = useState(() => {
+    const storedSettings = readSettings();
+    return profileName ? { ...storedSettings, name: profileName } : storedSettings;
+  });
   const [now] = useState(() => new Date());
   const [activePage, setActivePage] = useState("Dashboard");
   const [query, setQuery] = useState("");
@@ -293,6 +296,15 @@ function App() {
     setCategoryFilter(project);
   }
 
+  async function handleSignOut() {
+    try {
+      await onSignOut();
+    } catch (error) {
+      console.error("Could not sign out of Taskly:", error);
+      setNotice(error instanceof Error ? error.message : "Could not sign out. Please try again.");
+    }
+  }
+
   const heading = activePage === "Dashboard" ? "Your productivity, in focus." : activePage === "My Tasks" ? "All your tasks, in one place." : activePage === "Today" ? "Make today count." : activePage === "Upcoming" ? "A clear view of what's next." : activePage === "Calendar" ? "Your time, beautifully planned." : activePage === "Completed" ? "Look how far you've come." : activePage === "Projects" ? "Big things, broken down." : activePage === "Analytics" ? "Small steps add up." : "Make Taskly yours.";
   const timeDisplay = `${String(Math.floor(secondsLeft / 60)).padStart(2, "0")}:${String(secondsLeft % 60).padStart(2, "0")}`;
 
@@ -319,6 +331,7 @@ function App() {
         <div className="sidebar-bottom">
           <div className="focus-mini"><div className="focus-mini-icon"><Zap size={16} /></div><div><strong>Need a focus boost?</strong><span>Start a focus session</span></div><button aria-label="Go to focus timer" onClick={() => selectPage("Analytics")}><ChevronRight size={16} /></button></div>
           <button className={`nav-link ${activePage === "Settings" ? "active" : ""}`} onClick={() => selectPage("Settings")}><Settings size={18} /><span>Settings</span></button>
+          <button className="nav-link" onClick={handleSignOut}><LogOut size={18} /><span>Sign out</span></button>
           <div className="user-card"><div className="user-avatar">{(settings.name || "F").charAt(0).toUpperCase()}</div><div className="user-copy"><strong>{settings.name || "Your profile"}</strong><span>Personal plan</span></div><button title="Settings" aria-label="Open settings" onClick={() => selectPage("Settings")}><MoreHorizontal size={18} /></button></div>
         </div>
       </aside>
