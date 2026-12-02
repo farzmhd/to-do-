@@ -69,10 +69,10 @@ function readStoredTasks() {
 function readSettings() {
   try {
     const value = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}");
-    return { theme: value.theme === "dark" ? "dark" : "light", name: value.name || "Faraz", focusLength: Number(value.focusLength) || 25 };
+    return { theme: value.theme === "dark" ? "dark" : "light", name: typeof value.name === "string" ? value.name : "", focusLength: Number(value.focusLength) || 25 };
   } catch (error) {
     console.error("Could not load Taskly settings:", error);
-    return { theme: "light", name: "Faraz", focusLength: 25 };
+    return { theme: "light", name: "", focusLength: 25 };
   }
 }
 
@@ -332,19 +332,19 @@ function App({ onSignOut, profileName }) {
           <div className="focus-mini"><div className="focus-mini-icon"><Zap size={16} /></div><div><strong>Need a focus boost?</strong><span>Start a focus session</span></div><button aria-label="Go to focus timer" onClick={() => selectPage("Analytics")}><ChevronRight size={16} /></button></div>
           <button className={`nav-link ${activePage === "Settings" ? "active" : ""}`} onClick={() => selectPage("Settings")}><Settings size={18} /><span>Settings</span></button>
           <button className="nav-link" onClick={handleSignOut}><LogOut size={18} /><span>Exit</span></button>
-          <div className="user-card"><div className="user-avatar">{(settings.name || "F").charAt(0).toUpperCase()}</div><div className="user-copy"><strong>{settings.name || "Your profile"}</strong><span>Personal plan</span></div><button title="Settings" aria-label="Open settings" onClick={() => selectPage("Settings")}><MoreHorizontal size={18} /></button></div>
+          <div className="user-card"><div className="user-avatar">{(settings.name || "T").charAt(0).toUpperCase()}</div><div className="user-copy"><strong>{settings.name || "Your profile"}</strong><span>Personal plan</span></div><button title="Settings" aria-label="Open settings" onClick={() => selectPage("Settings")}><MoreHorizontal size={18} /></button></div>
         </div>
       </aside>
 
       <main className="main-content">
         <header className="topbar">
           <div className="breadcrumb"><button className="mobile-menu" aria-label="Open navigation" onClick={() => setShowMobileNav(true)}><Menu size={20} /></button><span>Workspace</span><ChevronRight size={14} /><strong>{activePage}</strong></div>
-          <div className="topbar-actions"><label className="global-search"><Search size={16} /><input value={query} onChange={(event) => { setQuery(event.target.value); if (event.target.value) setActivePage("My Tasks"); }} placeholder="Search anything..." /><kbd>⌘ K</kbd></label><button className="icon-button notification-button" aria-label={`${overdueCount} overdue tasks; open task list`} title={`${overdueCount} overdue tasks`} onClick={() => selectPage("My Tasks")}><Bell size={18} />{overdueCount > 0 && <span className="notification-dot" />}</button><div className="top-avatar">{(settings.name || "F").charAt(0).toUpperCase()}</div></div>
+          <div className="topbar-actions"><label className="global-search"><Search size={16} /><input value={query} onChange={(event) => { setQuery(event.target.value); if (event.target.value) setActivePage("My Tasks"); }} placeholder="Search anything..." /><kbd>⌘ K</kbd></label><button className="icon-button notification-button" aria-label={`${overdueCount} overdue tasks; open task list`} title={`${overdueCount} overdue tasks`} onClick={() => selectPage("My Tasks")}><Bell size={18} />{overdueCount > 0 && <span className="notification-dot" />}</button><div className="top-avatar">{(settings.name || "T").charAt(0).toUpperCase()}</div></div>
         </header>
 
         <div className="page-content">
         <div className="welcome-row">
-          <div><div className="date-kicker"><Sparkles size={14} /> YOUR PRODUCTIVITY SPACE <span>·</span> {now.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" }).toUpperCase()}</div><h1>{activePage === "Dashboard" ? `Good ${now.getHours() < 12 ? "morning" : now.getHours() < 18 ? "afternoon" : "evening"}, ${settings.name}!` : activePage}</h1><p>{heading}</p></div>
+          <div><div className="date-kicker"><Sparkles size={14} /> YOUR PRODUCTIVITY SPACE <span>·</span> {now.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" }).toUpperCase()}</div><h1>{activePage === "Dashboard" ? `Good ${now.getHours() < 12 ? "morning" : now.getHours() < 18 ? "afternoon" : "evening"}${settings.name.trim() ? `, ${settings.name.trim()}` : ""}!` : activePage}</h1><p>{heading}</p></div>
             <button className="primary-button" onClick={() => openTask()}><Plus size={17} /> New task</button>
           </div>
 
