@@ -2,11 +2,53 @@ import { lazy, Suspense, useEffect, useState } from "react";
 import {
   ArrowRight, Check, Eye, EyeOff, LockKeyhole, Mail, Moon, Sparkles, Sun, UserRound,
 } from "lucide-react";
-import { getSupabaseClient } from "./lib/supabase.js";
+import { getEnabledProviders, getSupabaseClient } from "./lib/supabase.js";
 import "./App.css";
 import "./Auth.css";
 
 const App = lazy(() => import("./App.jsx"));
+
+const RESET_PATH = "/reset-password";
+const AUTH_QUERY_KEYS = ["token_hash", "type", "error", "error_code", "error_description"];
+
+// Read email-link results (token_hash or error) once, before the Supabase client
+// starts, then strip them from the address bar so they never stay in history.
+// Hashes containing access_token are left for supabase-js (detectSessionInUrl).
+function readAuthRedirect() {
+  if (typeof window === "undefined") return { errorCode: "", tokenHash: "" };
+  const url = new URL(window.location.href);
+  const hash = new URLSearchParams(url.hash.replace(/^#/, ""));
+  const read = (key) => url.searchParams.get(key) || hash.get(key) || "";
+  const error = read("error");
+  const errorCode = read("error_code") || (error ? error : "");
+  const tokenHash = url.searchParams.get("token_hash") && read("type") === "recovery"
+    ? url.searchParams.get("token_hash")
+    : "";
+
+  const hasQueryParams = AUTH_QUERY_KEYS.some((key) => url.searchParams.has(key));
+  const hashHasError = !hash.get("access_token") && (hash.has("error") || hash.has("error_code"));
+  if (hasQueryParams || hashHasError) {
+    AUTH_QUERY_KEYS.forEach((key) => url.searchParams.delete(key));
+    if (hashHasError) url.hash = "";
+    window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+  }
+
+  return { errorCode, tokenHash };
+}
+
+const initialAuthRedirect = readAuthRedirect();
+
+function initialRecoveryState() {
+  const { errorCode, tokenHash } = initialAuthRedirect;
+  if (errorCode) return { status: errorCode === "otp_expired" ? "expired" : "invalid", tokenHash: "" };
+  if (tokenHash) return { status: "pending", tokenHash };
+  return { status: "none", tokenHash: "" };
+}
+
+function isSessionMissingError(error) {
+  const message = String(error?.message || "").toLowerCase();
+  return error?.name === "AuthSessionMissingError" || message.includes("session missing");
+}
 
 function readStoredTheme() {
   try {
@@ -20,12 +62,44 @@ function readStoredTheme() {
 
 function authErrorMessage(error) {
   const message = String(error?.message || "").toLowerCase();
-  if (message.includes("invalid login credentials")) return "That email and password don't match. Please try again.";
+  const code = String(error?.code || "").toLowerCase();
+  const name = String(error?.name || "").toLowerCase();
+  if (code === "email_not_confirmed" || message.includes("email not confirmed")) {
+    return "Please confirm your email address before signing in. Check your inbox for the confirmation link.";
+  }
+  if (code === "invalid_credentials" || message.includes("invalid login credentials")) {
+    return "That email and password don't match. Check your details and try again, or reset your password.";
+  }
+  if (
+    name === "authretryablefetcherror"
+    || error instanceof TypeError
+    || ["failed to fetch", "fetch failed", "network error", "networkerror", "load failed"].some((part) => message.includes(part))
+  ) {
+    return "We couldn't connect to the authentication service. Check your internet connection and try again.";
+  }
+  if (code === "otp_disabled" || message.includes("signups not allowed for otp")) {
+    return "We couldn't find a Taskly account for that email. Check the address, or create an account.";
+  }
+  if (code === "provider_disabled" || message.includes("provider is not enabled")) {
+    return "Google sign-in isn't switched on yet. Please use your email instead.";
+  }
   if (message.includes("already registered") || message.includes("already been registered")) return "An account with this email already exists. Try signing in instead.";
   if (message.includes("password") && (message.includes("characters") || message.includes("length"))) return "Choose a longer password and try again.";
   if (message.includes("session missing") || message.includes("invalid token") || message.includes("expired")) return "This password reset link is invalid or has expired. Request a new one.";
+  if (code === "over_email_send_rate_limit" || message.includes("email rate limit")) {
+    return "Too many emails were sent recently. Only a few reset emails can be sent per hour, so please wait up to an hour and try again. Your last reset email may still work if you haven't opened it.";
+  }
   if (message.includes("rate limit") || message.includes("too many requests")) return "Too many attempts. Please wait a moment and try again.";
   return error?.message || "We couldn't complete that request. Please try again.";
+}
+
+function isRecoveryLinkError(error) {
+  const message = String(error?.message || "").toLowerCase();
+  const code = String(error?.code || "").toLowerCase();
+  return ["otp_expired", "invalid_token", "session_not_found"].includes(code)
+    || message.includes("invalid token")
+    || message.includes("invalid otp")
+    || message.includes("expired");
 }
 
 function initializeSupabase() {
@@ -47,7 +121,12 @@ function AuthGate() {
   const [pathname, setPathname] = useState(() => window.location.pathname);
   const profileName = typeof user?.user_metadata?.name === "string" ? user.user_metadata.name : "";
   const [loading, setLoading] = useState(Boolean(client));
-  const [sessionError, setSessionError] = useState("");
+  const [recovery, setRecovery] = useState(initialRecoveryState);
+  const [sessionError, setSessionError] = useState(() => (
+    initialAuthRedirect.errorCode && window.location.pathname !== RESET_PATH
+      ? "That sign-in link didn't work. It may have expired or already been used. Please try again."
+      : ""
+  ));
   const [theme, setTheme] = useState(readStoredTheme);
   const [themeError, setThemeError] = useState("");
 
@@ -55,11 +134,20 @@ function AuthGate() {
     if (!client) return undefined;
     let active = true;
     const authEventRevision = { current: 0 };
-    const { data: { subscription } } = client.auth.onAuthStateChange((_event, session) => {
+    const { data: { subscription } } = client.auth.onAuthStateChange((event, session) => {
       if (!active) return;
       authEventRevision.current += 1;
+      if (event === "PASSWORD_RECOVERY") {
+        // A valid recovery link was opened: always show the reset form, even if
+        // Supabase fell back to the Site URL instead of /reset-password.
+        setRecovery({ status: "session", tokenHash: "" });
+        if (window.location.pathname !== RESET_PATH) {
+          window.history.replaceState({}, "", RESET_PATH);
+          setPathname(RESET_PATH);
+        }
+      }
       setUser(session?.user || null);
-      setSessionError("");
+      if (event !== "INITIAL_SESSION") setSessionError("");
       if (!session) setTheme(readStoredTheme());
       setLoading(false);
     });
@@ -123,7 +211,10 @@ function AuthGate() {
   async function signOut() {
     if (!client) throw new Error("Supabase is not configured. Please try again after setup.");
     const { error } = await client.auth.signOut();
-    if (error) throw error;
+    // supabase-js clears the local session even when the server session is
+    // already gone, so a missing session is not a sign-out failure.
+    if (error && !isSessionMissingError(error)) throw error;
+    setUser(null);
   }
 
   function navigate(path) {
@@ -133,6 +224,7 @@ function AuthGate() {
 
   async function returnToLogin() {
     if (user) await signOut();
+    setRecovery({ status: "none", tokenHash: "" });
     navigate("/");
   }
 
@@ -149,7 +241,7 @@ function AuthGate() {
     );
   }
 
-  if (pathname === "/reset-password") {
+  if (pathname === RESET_PATH) {
     return (
       <AuthScreen
         key={pathname}
@@ -159,6 +251,9 @@ function AuthGate() {
         sessionError={sessionError}
         initialMode="reset"
         hasRecoverySession={Boolean(user)}
+        recoveryStatus={recovery.status}
+        recoveryTokenHash={recovery.tokenHash}
+        onRecoveryVerified={() => setRecovery({ status: "session", tokenHash: "" })}
         onToggleTheme={toggleTheme}
         onClearSessionError={() => setSessionError("")}
         onReturnToLogin={returnToLogin}
@@ -197,6 +292,9 @@ function AuthScreen({
   sessionError,
   initialMode,
   hasRecoverySession,
+  recoveryStatus = "none",
+  recoveryTokenHash = "",
+  onRecoveryVerified = () => {},
   onToggleTheme,
   onClearSessionError,
   onReturnToLogin,
@@ -211,6 +309,38 @@ function AuthScreen({
   const [errorMessage, setErrorMessage] = useState("");
   const [successMessage, setSuccessMessage] = useState("");
   const [passwordUpdated, setPasswordUpdated] = useState(false);
+  const [recoveryLinkError, setRecoveryLinkError] = useState("");
+  const [googleEnabled, setGoogleEnabled] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    getEnabledProviders()
+      .then((providers) => { if (active) setGoogleEnabled(Boolean(providers.google)); })
+      .catch((error) => console.error("Could not load Taskly sign-in options:", error));
+    return () => { active = false; };
+  }, []);
+
+  async function signInWithGoogle() {
+    setErrorMessage("");
+    setSuccessMessage("");
+    setSubmitting(true);
+    try {
+      const { error } = await client.auth.signInWithOAuth({
+        provider: "google",
+        options: { redirectTo: new URL("/", window.location.origin).toString() },
+      });
+      if (error) throw error;
+      // The browser now leaves for Google; keep the button disabled meanwhile.
+    } catch (error) {
+      console.error("Taskly Google sign-in failed:", error);
+      setErrorMessage(authErrorMessage(error));
+      setSubmitting(false);
+    }
+  }
+  const canResetPassword = hasRecoverySession || (recoveryStatus === "pending" && Boolean(recoveryTokenHash));
+  const recoveryProblem = recoveryLinkError
+    || (recoveryStatus === "expired" || recoveryStatus === "invalid" ? recoveryStatus : "")
+    || (canResetPassword ? "" : "missing");
 
   function changeMode(nextMode) {
     setMode(nextMode);
@@ -238,7 +368,7 @@ function AuthScreen({
     const normalizedEmail = email.trim().toLowerCase();
     const needsEmail = mode !== "reset";
     const needsPassword = mode === "login" || mode === "signup";
-    if (mode === "reset" && !hasRecoverySession) {
+    if (mode === "reset" && recoveryProblem) {
       setErrorMessage("This password reset link is invalid or has expired. Request a new one.");
       return;
     }
@@ -273,11 +403,18 @@ function AuthScreen({
         const { data, error } = await client.auth.signUp({
           email: normalizedEmail,
           password,
-          options: { data: { name: name.trim() } },
+          options: {
+            data: { name: name.trim() },
+            emailRedirectTo: new URL("/", window.location.origin).toString(),
+          },
         });
         if (error) throw error;
 
-        if (!data.session) {
+        // With email confirmation on, Supabase hides existing accounts by returning
+        // a user with no identities instead of an error.
+        if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+          setErrorMessage("An account with this email already exists. Sign in, or use “Forgot password?” to set a new password.");
+        } else if (!data.session) {
           setSuccessMessage("Account created. Check your email to confirm your address, then sign in.");
         }
       } else if (mode === "login") {
@@ -286,6 +423,16 @@ function AuthScreen({
           password,
         });
         if (error) throw error;
+      } else if (mode === "magic") {
+        const { error } = await client.auth.signInWithOtp({
+          email: normalizedEmail,
+          options: {
+            shouldCreateUser: false,
+            emailRedirectTo: new URL("/", window.location.origin).toString(),
+          },
+        });
+        if (error) throw error;
+        setSuccessMessage("Check your email and tap the sign-in link once. Open it on this device, and you'll be signed in straight away.");
       } else if (mode === "forgot") {
         const { error } = await client.auth.resetPasswordForEmail(normalizedEmail, {
           redirectTo: new URL("/reset-password", window.location.origin).toString(),
@@ -293,6 +440,16 @@ function AuthScreen({
         if (error) throw error;
         setSuccessMessage("If an account exists for that email, you'll receive a password reset link shortly.");
       } else {
+        if (!hasRecoverySession && recoveryTokenHash) {
+          // Token-hash links are verified only now, on a real user action, so
+          // email security scanners that pre-open links can't use up the token.
+          const { error: verifyError } = await client.auth.verifyOtp({
+            token_hash: recoveryTokenHash,
+            type: "recovery",
+          });
+          if (verifyError) throw verifyError;
+          onRecoveryVerified();
+        }
         const { error } = await client.auth.updateUser({ password });
         if (error) throw error;
         setPassword("");
@@ -302,6 +459,9 @@ function AuthScreen({
       }
     } catch (error) {
       console.error(`Taskly ${mode} failed:`, error);
+      if (mode === "reset" && isRecoveryLinkError(error)) {
+        setRecoveryLinkError(String(error?.code || "").toLowerCase() === "otp_expired" ? "expired" : "invalid");
+      }
       setErrorMessage(authErrorMessage(error));
     } finally {
       setSubmitting(false);
@@ -310,8 +470,15 @@ function AuthScreen({
 
   const isSignup = mode === "signup";
   const isForgot = mode === "forgot";
+  const isMagic = mode === "magic";
   const isReset = mode === "reset";
-  const resetLinkUnavailable = isReset && !hasRecoverySession;
+  const isEmailOnly = isForgot || isMagic;
+  const resetLinkUnavailable = isReset && !passwordUpdated && Boolean(recoveryProblem);
+  const recoveryProblemMessage = recoveryProblem === "expired"
+    ? "This reset link has expired or was already used. Reset links work only once and only for a limited time. Request a new reset email to continue."
+    : recoveryProblem === "invalid"
+      ? "This reset link is invalid. Make sure you opened the most recent email, then request a new one if needed."
+      : "Open the password reset link from your email to choose a new password, or request a new reset email.";
 
   return (
     <main className="auth-page">
@@ -336,13 +503,15 @@ function AuthScreen({
           <div className="auth-intro">
             <span className="auth-kicker"><Sparkles size={14} /> YOUR PRODUCTIVITY SPACE</span>
             <h1>
-              {isSignup ? "Make space for what matters." : isForgot ? "Forgot your password?" : isReset ? "Choose a new password." : "Welcome back."}
+              {isSignup ? "Make space for what matters." : isForgot ? "Forgot your password?" : isMagic ? "Sign in without a password." : isReset ? "Choose a new password." : "Welcome back."}
             </h1>
             <p>
               {isSignup
                 ? "Create your account and bring your plans together."
                 : isForgot
                   ? "Enter your email and we'll send you a secure reset link."
+                  : isMagic
+                    ? "Enter your email and we'll send you a link that signs you in instantly."
                   : isReset
                     ? "Choose a new password for your Taskly account."
                     : "Sign in to pick up right where you left off."}
@@ -352,10 +521,19 @@ function AuthScreen({
           {resetLinkUnavailable ? (
             <div className="auth-form">
               <p className="auth-message auth-message-error" role="alert">
-                This reset link is invalid or has expired. Return to login and request a new link.
+                {recoveryProblemMessage}
               </p>
-              {errorMessage && <p className="auth-message auth-message-error" role="alert">{errorMessage}</p>}
-              <button className="auth-submit" type="button" onClick={handleReturnToLogin}>
+              <button
+                className="auth-submit"
+                type="button"
+                onClick={() => {
+                  setRecoveryLinkError("");
+                  changeMode("forgot");
+                }}
+              >
+                Request a new reset email <ArrowRight size={17} />
+              </button>
+              <button className="auth-text-link" type="button" onClick={handleReturnToLogin}>
                 Return to login <ArrowRight size={17} />
               </button>
             </div>
@@ -406,7 +584,7 @@ function AuthScreen({
                 </label>
               )}
 
-              {!isForgot && (
+              {!isEmailOnly && (
                 <label className="auth-field">
                   <span>{isReset ? "New password" : "Password"}</span>
                   <span className="auth-input-wrap">
@@ -473,11 +651,27 @@ function AuthScreen({
                     ? "Create account"
                     : isForgot
                       ? "Send reset link"
-                      : isReset
-                        ? "Update password"
-                        : "Sign in"}
+                      : isMagic
+                        ? "Email me a sign-in link"
+                        : isReset
+                          ? "Update password"
+                          : "Sign in"}
                 {!submitting && <ArrowRight size={17} />}
               </button>
+
+              {mode === "login" && (
+                <>
+                  <div className="auth-divider">or</div>
+                  {googleEnabled && (
+                    <button className="auth-secondary" type="button" onClick={signInWithGoogle} disabled={submitting}>
+                      <GoogleMark /> Continue with Google
+                    </button>
+                  )}
+                  <button className="auth-secondary" type="button" onClick={() => changeMode("magic")} disabled={submitting}>
+                    <Mail size={17} aria-hidden="true" /> Email me a sign-in link
+                  </button>
+                </>
+              )}
             </form>
           )}
 
@@ -485,17 +679,19 @@ function AuthScreen({
             <p className="auth-switch">
               {isSignup
                 ? "Already have an account?"
-                : isForgot || isReset
-                  ? "Remembered your password?"
-                  : "New to Taskly?"}
+                : isMagic
+                  ? "Prefer your password?"
+                  : isForgot || isReset
+                    ? "Remembered your password?"
+                    : "New to Taskly?"}
               <button
                 type="button"
                 onClick={() => {
                   if (isReset) handleReturnToLogin();
-                  else changeMode(isSignup || isForgot ? "login" : "signup");
+                  else changeMode(isSignup || isEmailOnly ? "login" : "signup");
                 }}
               >
-                {isSignup || isForgot || isReset ? "Return to login" : "Create an account"}
+                {isSignup || isEmailOnly || isReset ? "Return to login" : "Create an account"}
               </button>
             </p>
           )}
@@ -525,6 +721,17 @@ function AuthScreen({
         <div className="auth-visual-footer"><span>Thoughtful planning, less noise.</span><span>✦</span></div>
       </aside>
     </main>
+  );
+}
+
+function GoogleMark() {
+  return (
+    <svg width="17" height="17" viewBox="0 0 48 48" aria-hidden="true">
+      <path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z" />
+      <path fill="#FF3D00" d="m6.3 14.7 6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z" />
+      <path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z" />
+      <path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z" />
+    </svg>
   );
 }
 
