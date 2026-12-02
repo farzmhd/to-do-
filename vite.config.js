@@ -36,6 +36,8 @@ export default defineConfig({
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
         navigateFallback: '/index.html',
+        // Let the Android app download link reach the real file.
+        navigateFallbackDenylist: [/\.apk$/],
         cleanupOutdatedCaches: true,
       },
     }),

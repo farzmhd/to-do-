@@ -1,0 +1,8 @@
+{
+  "appId": "app.taskly.todo",
+  "appName": "Taskly",
+  "webDir": "dist",
+  "android": {
+    "backgroundColor": "#f7f7fb"
+  }
+}
